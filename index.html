@@ -2740,8 +2740,9 @@ const workExecution = (() => {
     (overrun ? ' execution-overrun' : '') + '">' + text + '</td>';
   const totalsText = view => 'По позициям ' + amountText(view?.subtotal) + ' · НДС ' + amountText(view?.vat) +
     ' · К оплате по акту ' + amountText(view?.total);
-  const balanceText = (contract, totals) => 'Общий остаток по смете ' +
-    (contract.vatMode === 'none' ? 'без НДС ' : 'с НДС ') + amountText(totals?.total);
+  const vatLabel = contract => contract.vatMode === 'none' ? 'без НДС' : 'с НДС';
+  const balanceText = (contract, totals) => 'Общий остаток по смете ' + vatLabel(contract) + ' ' + amountText(totals?.total);
+  const periodTotalText = (contract, totals) => 'Сумма выполнения за период ' + vatLabel(contract) + ' ' + amountText(totals?.total);
   const vatEligible = (contract, item) => contract.vatMode === 'add' ||
     (contract.vatMode === 'estimate' && addsEstimateVat(item.category));
   const signedActs = (data, contractId) => data.acts.filter(act => act.contractId === contractId && act.status === 'signed')
@@ -2866,7 +2867,7 @@ const workExecution = (() => {
     const headers = ['Позиция', 'Объём по смете', 'Выполнено за период', 'Выполнено всего', 'Остаток по смете', 'Остаток, ₽', 'Предъявлено',
       'Проверено', 'Принято по текущему акту', 'Принято ранее', 'Принято всего', 'Остаток по актам',
       'Сумма за период', 'Ждёт приёмки', 'Комментарий'];
-    let subtotal = 0;
+    const amounts = [];
     const balances = [];
     const rows = new Map(contract.items.map((item, index) => {
       const entry = report.items[item.id] ?? {};
@@ -2874,9 +2875,10 @@ const workExecution = (() => {
       const completed = actualTotal(reportList, item.id) ?? 0;
       const balance = units(item.volume - completed);
       const balanceAmount = lineAmountCents(balance, item.price);
-      balances.push({ amount: balanceAmount ?? 0, vatEligible: vatEligible(contract, item) });
+      const taxable = vatEligible(contract, item);
+      balances.push({ amount: balanceAmount ?? 0, vatEligible: taxable });
       const amount = lineAmountCents(entry.actual, item.price);
-      subtotal += amount ?? 0;
+      amounts.push({ amount: amount ?? 0, vatEligible: taxable });
       const edit = key => field(key + index, key === 'comment' ? 'Комментарий' : 'Объём', entry[key] ?? '', 'text', false,
         key === 'actual' ? ' aria-describedby="execution-actual-help"' : '');
       const markup = '<tr data-execution-item="' + esc(item.id) + '"><td><strong>' + esc(item.number + ' · ' + item.name) + '</strong><span class="secondary">' + esc(item.unit) +
@@ -2896,7 +2898,7 @@ const workExecution = (() => {
     const reportRows = contract.side === 'customer'
       ? reportRowsBySection(estimate, rows, headers.length) : [...rows.values()];
     const reportForm = form('quantities', table(headers, reportRows, 'Добавьте позиции в договорную смету.') +
-      '<p><strong id="execution-report-total">Сумма выполнения за период по расценкам договора ' + amountText(subtotal) + '</strong></p>' +
+      '<p><strong id="execution-report-total">' + periodTotalText(contract, contractTotals(contract, amounts)) + '</strong></p>' +
       '<p><strong id="execution-report-balance">' + balanceText(contract, contractTotals(contract, balances)) + '</strong></p>' +
       (contract.items.length ? button('Сохранить выполнение') : ''));
     return create + '<section class="panel execution-box"><div class="positions-head"><h2>Выполнение за период</h2>' +
@@ -3145,7 +3147,7 @@ const workExecution = (() => {
     const { estimate, contract, report, act } = context;
     const items = new Map(contract.items.map(item => [item.id, item]));
     const otherReports = draft ? [] : data.reports.filter(entry => entry.contractId === contract.id && entry.id !== report.id);
-    let subtotal = 0;
+    const amounts = [];
     const balances = [];
     let invalid = false;
     let changed = false;
@@ -3180,9 +3182,13 @@ const workExecution = (() => {
       update('amount', amountText(amount), exceedsAvailable);
       input.setAttribute('aria-invalid', String(invalidInput || exceedsAvailable));
       invalid ||= invalidInput;
-      subtotal += amount ?? 0;
-      if (!draft) balances.push({ amount: balanceAmount ?? 0, vatEligible: vatEligible(contract, item) });
-      if (draft && volume > 0) lines.push({ itemId: item.id, quantity: volume });
+      if (draft) {
+        if (volume > 0) lines.push({ itemId: item.id, quantity: volume });
+      } else {
+        const taxable = vatEligible(contract, item);
+        amounts.push({ amount: amount ?? 0, vatEligible: taxable });
+        balances.push({ amount: balanceAmount ?? 0, vatEligible: taxable });
+      }
     }
     if (draft) {
       main.querySelector('#execution-act-total').textContent =
@@ -3194,7 +3200,7 @@ const workExecution = (() => {
       }
     } else {
       element.querySelector('#execution-report-total').textContent =
-        'Сумма выполнения за период по расценкам договора ' + amountText(invalid ? null : subtotal);
+        periodTotalText(contract, invalid ? null : contractTotals(contract, amounts));
       element.querySelector('#execution-report-balance').textContent =
         balanceText(contract, invalid ? null : contractTotals(contract, balances));
     }
