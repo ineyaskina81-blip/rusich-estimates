@@ -2734,6 +2734,12 @@ const workExecution = (() => {
     const measured = reports.map(report => report.items[itemId]?.actual).filter(value => value != null);
     return measured.length ? sum(measured) : null;
   };
+  const amountText = cents => money(cents == null ? null : cents / 100);
+  const volumeText = volume => volume == null ? '—' : volumeFormat.format(volume);
+  const previewCell = (key, text, overrun = false) => '<td data-live="' + key + '" class="num' +
+    (overrun ? ' execution-overrun' : '') + '">' + text + '</td>';
+  const totalsText = view => 'По позициям ' + amountText(view?.subtotal) + ' · НДС ' + amountText(view?.vat) +
+    ' · К оплате по акту ' + amountText(view?.total);
   const signedActs = (data, contractId) => data.acts.filter(act => act.contractId === contractId && act.status === 'signed')
     .sort((left, right) => left.signedAt.localeCompare(right.signedAt));
   const actLine = (act, itemId) => act.lines.find(line => line.itemId === itemId);
@@ -2844,37 +2850,40 @@ const workExecution = (() => {
     if (!report) return create;
     const headers = ['Позиция', 'Объём по смете', 'Выполнено за период', 'Выполнено всего', 'Остаток по смете', 'Предъявлено',
       'Проверено', 'Принято по текущему акту', 'Принято ранее', 'Принято всего', 'Остаток по актам',
-      'Ждёт приёмки', 'Комментарий'];
+      'Сумма за период', 'Ждёт приёмки', 'Комментарий'];
+    let subtotal = 0;
     const rows = new Map(contract.items.map((item, index) => {
       const entry = report.items[item.id] ?? {};
       const figures = quantities(data, contract, report, item, selectedAct?.status === 'signed' ? selectedAct : null);
       const completed = actualTotal(reportList, item.id) ?? 0;
       const balance = units(item.volume - completed);
-      const volumeCell = value => '<td class="num' + (balance < 0 ? ' execution-overrun' : '') + '">' +
-        volumeFormat.format(value) + '</td>';
+      const amount = lineAmountCents(entry.actual, item.price);
+      subtotal += amount ?? 0;
       const edit = key => field(key + index, key === 'comment' ? 'Комментарий' : 'Объём', entry[key] ?? '', 'text', false,
         key === 'actual' ? ' aria-describedby="execution-actual-help"' : '');
-      const markup = '<tr><td><strong>' + esc(item.number + ' · ' + item.name) + '</strong><span class="secondary">' + esc(item.unit) +
+      const markup = '<tr data-execution-item="' + esc(item.id) + '"><td><strong>' + esc(item.number + ' · ' + item.name) + '</strong><span class="secondary">' + esc(item.unit) +
         ' · ' + money(item.price) + '/ед.</span>' + (figures.excess > 0 ? '<span class="pill wait">Превышение ' +
         quantity(figures.excess) + ' ' + esc(item.unit) + '</span>' : '') +
         '</td><td class="num">' + volumeFormat.format(item.volume) + '</td><td>' + edit('actual') + '</td>' +
-        volumeCell(completed) + volumeCell(balance) + '<td>' + edit('submitted') +
+        previewCell('completed', volumeText(completed), balance < 0) +
+        previewCell('balance', volumeText(balance), balance < 0) + '<td>' + edit('submitted') +
         '</td><td>' + edit('verified') + '</td><td class="num">' +
         quantity(selectedAct?.status === 'signed' ? actQuantity(selectedAct, item.id) : null) + '</td><td class="num">' +
         quantity(figures.previous) + '</td><td class="num">' + quantity(figures.cumulative) + '</td><td class="num">' +
-        quantity(figures.remaining) + '</td><td class="num">' +
+        quantity(figures.remaining) + '</td>' + previewCell('amount', amountText(amount)) + '<td class="num">' +
         quantity(figures.pending) + '</td><td>' + edit('comment') + '</td></tr>';
       return [item.id, markup];
     }));
     const reportRows = contract.side === 'customer'
       ? reportRowsBySection(estimate, rows, headers.length) : [...rows.values()];
     const reportForm = form('quantities', table(headers, reportRows, 'Добавьте позиции в договорную смету.') +
+      '<p><strong id="execution-report-total">Сумма выполнения за период по расценкам договора ' + amountText(subtotal) + '</strong></p>' +
       (contract.items.length ? button('Сохранить выполнение') : ''));
     return create + '<section class="panel execution-box"><div class="positions-head"><h2>Выполнение за период</h2>' +
       '<label>Отчётный период <select id="execution-report">' + reportList.map(item => option(item.id, periodLabel(item), report.id)).join('') +
       '</select></label></div><p class="note" id="execution-actual-help">В графе «Выполнено за период» введите объём числом, ' +
       'процент от объёма по смете (например, 25%) или * для 100%. После сохранения в графе будет указан объём в единицах позиции.</p>' +
-      '<p class="note">«Выполнено всего» — сумма сохранённых объёмов по этому договору за все периоды. ' +
+      '<p class="note">«Выполнено всего» учитывает введённый объём текущего периода и сохранённые объёмы других периодов по этому договору. ' +
       'Отрицательный остаток показывает превышение сметного объёма.</p>' +
       reportForm + '</section>';
   }
@@ -2892,15 +2901,17 @@ const workExecution = (() => {
       if (act.status === 'draft') {
         const candidates = contract.items.filter(item => available.includes(item) || actQuantity(act, item.id) > 0);
         const headers = ['Позиция', 'Объём по смете', 'По подписанным актам', 'Остаток до акта',
-          'Доступно к включению', 'Объём в акте', 'Цена за ед., ₽'];
+          'Доступно к включению', 'Объём в акте', 'Остаток после акта', 'Цена за ед., ₽', 'Сумма по строке'];
         const rows = new Map(candidates.map(item => {
           const figures = quantities(data, contract, report, item);
           const volume = actLine(act, item.id)?.quantity;
           const cells = [item.volume, figures.cumulative, figures.remaining, figures.available].map(value =>
             '<td class="num">' + volumeFormat.format(value) + '</td>').join('');
-          return [item.id, '<tr><td>' + esc(item.number + ' · ' + item.name) + '<span class="secondary">' + esc(item.unit) +
+          const balance = units(figures.remaining - (volume ?? 0));
+          return [item.id, '<tr data-execution-item="' + esc(item.id) + '"><td>' + esc(item.number + ' · ' + item.name) + '<span class="secondary">' + esc(item.unit) +
             '</span></td>' + cells + '<td>' + field('v-' + item.id, 'Объём в акте', volume ?? '', 'text', false,
-              ' aria-describedby="execution-act-volume-help"') + '</td><td>' + money(item.price) + '</td></tr>'];
+              ' aria-describedby="execution-act-volume-help"') + '</td>' + previewCell('balance', volumeText(balance), balance < 0) +
+            '<td>' + money(item.price) + '</td>' + previewCell('amount', amountText(lineAmountCents(volume, item.price))) + '</tr>'];
         }));
         const actRows = contract.side === 'customer'
           ? reportRowsBySection(estimate, rows, headers.length) : [...rows.values()];
@@ -2912,8 +2923,7 @@ const workExecution = (() => {
           '<tr><td>' + esc(line.number + ' · ' + line.name) + '</td><td>' + quantity(line.quantity) + ' ' + esc(line.unit) +
           '</td><td>' + money(line.price) + '</td><td>' + money(line.amount / 100) + '</td></tr>'));
       }
-      detail += '<p><strong>По позициям ' + money(view.subtotal / 100) + ' · НДС ' + money(view.vat / 100) +
-        ' · К оплате по акту ' + money(view.total / 100) + '</strong></p>' +
+      detail += '<p><strong id="execution-act-total">' + totalsText(view) + '</strong></p>' +
         (act.status === 'draft' && act.lines.length ? form('sign', button('Отметить как подписанный')) : '') +
         (act.lines.length ? '<button class="btn" type="button" id="execution-download-act">Выгрузить КС-2 в Excel</button>' : '') +
         (act.status === 'signed' ? form('payment', '<label>Оплата<select name="payment">' +
@@ -3108,6 +3118,57 @@ const workExecution = (() => {
     ok(volume <= available, item.name + ' · превышение доступного объёма на ' + quantity(units(volume - available)) + ' ' + item.unit + '.');
   }
 
+  function updateExecutionPreview(element, data, context, draft) {
+    const { estimate, contract, report, act } = context;
+    const items = new Map(contract.items.map(item => [item.id, item]));
+    const otherReports = draft ? [] : data.reports.filter(entry => entry.contractId === contract.id && entry.id !== report.id);
+    let subtotal = 0;
+    let invalid = false;
+    let changed = false;
+    const lines = [];
+    for (const row of element.querySelectorAll('[data-execution-item]')) {
+      const item = items.get(row.dataset.executionItem);
+      const input = row.querySelector(draft ? 'input[name^="v-"]' : 'input[name^="actual"]');
+      const value = input.value.trim();
+      const figures = draft ? quantities(data, contract, report, item) : null;
+      changed ||= input.value !== input.defaultValue;
+      let volume = null;
+      let invalidInput = false;
+      try {
+        if (value) volume = draft ? readActVolume(value, data, contract, report, item) : readActualVolume(value, item);
+      } catch {
+        invalidInput = true;
+      }
+      const completed = draft ? volume ?? 0 : sum([actualTotal(otherReports, item.id) ?? 0, volume ?? 0]);
+      const balance = units((figures?.remaining ?? item.volume) - completed);
+      const overrun = balance < 0;
+      const exceedsAvailable = draft && volume > figures.available;
+      const amount = lineAmountCents(volume, item.price);
+      const update = (key, text, marked = false) => {
+        const cell = row.querySelector('[data-live="' + key + '"]');
+        cell.textContent = text;
+        cell.classList.toggle('execution-overrun', marked);
+      };
+      if (!draft) update('completed', volumeText(invalidInput ? null : completed), !invalidInput && overrun);
+      update('balance', volumeText(invalidInput ? null : balance), !invalidInput && overrun);
+      update('amount', amountText(amount), exceedsAvailable);
+      input.setAttribute('aria-invalid', String(invalidInput || exceedsAvailable));
+      invalid ||= invalidInput;
+      subtotal += amount ?? 0;
+      if (draft && volume > 0) lines.push({ itemId: item.id, quantity: volume });
+    }
+    if (draft) {
+      main.querySelector('#execution-act-total').textContent =
+        totalsText(invalid ? null : snapshot(estimate, contract, report, { ...act, lines }));
+      for (const control of main.querySelectorAll('#execution-download-act, [data-exec-action="sign"] button')) {
+        control.disabled = changed;
+      }
+    } else {
+      element.querySelector('#execution-report-total').textContent =
+        'Сумма выполнения за период по расценкам договора ' + amountText(invalid ? null : subtotal);
+    }
+  }
+
   const isPurgedObject = item => item.removedFromRegister && item.executionPurged && !item.execution;
 
   function deleteObjectExecution(item) {
@@ -3230,9 +3291,16 @@ const workExecution = (() => {
       message.scrollIntoView({ block: 'nearest' });
     }
     for (const element of main.querySelectorAll('[data-exec-action]')) {
+      const action = element.dataset.execAction;
+      if (action === 'quantities' || action === 'act-lines') {
+        const draft = action === 'act-lines';
+        const inputSelector = draft ? 'input[name^="v-"]' : 'input[name^="actual"]';
+        element.oninput = event => {
+          if (event.target.matches(inputSelector)) updateExecutionPreview(element, data, { estimate, contract, report, act }, draft);
+        };
+      }
       element.onsubmit = event => {
         event.preventDefault();
-        const action = element.dataset.execAction;
         const fields = new FormData(element);
         const read = key => String(fields.get(key) ?? '').trim();
         const next = structuredClone(data);
