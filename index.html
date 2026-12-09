@@ -2891,11 +2891,22 @@ const workExecution = (() => {
       const view = snapshot(estimate, contract, report, act);
       if (act.status === 'draft') {
         const candidates = contract.items.filter(item => available.includes(item) || actQuantity(act, item.id) > 0);
-        detail = form('act-lines', table(['Позиция', 'Доступно к включению', 'Объём в акте', 'Цена за ед., ₽'], candidates.map(item =>
-          '<tr><td>' + esc(item.number + ' · ' + item.name) + '</td><td>' + quantity(quantities(data, contract, report, item).available) +
-          ' ' + esc(item.unit) + '</td><td>' + field('v-' + item.id, 'Объём в акте', actQuantity(act, item.id), 'text', false) +
-          '</td><td>' + money(item.price) + '</td></tr>'), 'Нет проверенных объёмов в пределах договора.') +
-          button('Сохранить объёмы акта'));
+        const headers = ['Позиция', 'Объём по смете', 'По подписанным актам', 'Остаток до акта',
+          'Доступно к включению', 'Объём в акте', 'Цена за ед., ₽'];
+        const rows = new Map(candidates.map(item => {
+          const figures = quantities(data, contract, report, item);
+          const volume = actLine(act, item.id)?.quantity;
+          const cells = [item.volume, figures.cumulative, figures.remaining, figures.available].map(value =>
+            '<td class="num">' + volumeFormat.format(value) + '</td>').join('');
+          return [item.id, '<tr><td>' + esc(item.number + ' · ' + item.name) + '<span class="secondary">' + esc(item.unit) +
+            '</span></td>' + cells + '<td>' + field('v-' + item.id, 'Объём в акте', volume ?? '', 'text', false,
+              ' aria-describedby="execution-act-volume-help"') + '</td><td>' + money(item.price) + '</td></tr>'];
+        }));
+        const actRows = contract.side === 'customer'
+          ? reportRowsBySection(estimate, rows, headers.length) : [...rows.values()];
+        detail = '<p class="note" id="execution-act-volume-help">Введите число, 25% от объёма по смете, ' +
+          '25% ОСТ от остатка или * для всего остатка. В акт можно включить объём в пределах графы «Доступно к включению».</p>' +
+          form('act-lines', table(headers, actRows, 'Нет проверенных объёмов в пределах договора.') + button('Сохранить объёмы акта'));
       } else {
         detail = table(['Позиция', 'Объём в акте', 'Цена за ед., ₽', 'Сумма, ₽'], view.lines.map(line =>
           '<tr><td>' + esc(line.number + ' · ' + line.name) + '</td><td>' + quantity(line.quantity) + ' ' + esc(line.unit) +
@@ -3035,7 +3046,8 @@ const workExecution = (() => {
     'act-lines'(data, { contract, report, act }, read) {
       ok(act.status === 'draft', 'Эта операция доступна для черновика.');
       act.lines = contract.items.flatMap(item => {
-        const volume = numeric(read('v-' + item.id) || '0');
+        const value = read('v-' + item.id);
+        const volume = value ? readActVolume(value, data, contract, report, item) : 0;
         if (!volume) return [];
         checkActVolume(data, contract, report, item, volume);
         return [{ itemId: item.id, quantity: volume }];
@@ -3068,14 +3080,21 @@ const workExecution = (() => {
     return value;
   }
 
-  function readActualVolume(value, item) {
-    if (value === '*') return units(item.volume);
+  function readActualVolume(value, item, base = item.volume) {
+    if (value === '*') return units(base);
     if (!value.endsWith('%')) return numeric(value);
     const percent = readEstimateNumber(value.slice(0, -1));
-    const volume = item.volume * (percent / 100);
+    const volume = base * (percent / 100);
     ok(Number.isFinite(volume) && volume >= 0 && volume <= maxQuantity,
       item.name + ' · введите процент, который даёт допустимый объём (например, 25%).');
     return units(volume);
+  }
+
+  function readActVolume(value, data, contract, report, item) {
+    const remainingPercent = value.match(/^(.*%)\s*ост$/i);
+    if (value !== '*' && !remainingPercent) return readActualVolume(value, item);
+    const remaining = Math.max(0, quantities(data, contract, report, item).remaining);
+    return readActualVolume(remainingPercent?.[1] ?? value, item, remaining);
   }
 
   function numeric(value, max = maxQuantity, label = 'Объём или цена') {
