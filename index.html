@@ -2711,6 +2711,7 @@ function downloadExecutionAct(act) {
 const workExecution = (() => {
   const blank = () => ({ contracts: [], reports: [], acts: [] });
   const selected = { object: '', contract: '', report: '' };
+  let showHiddenObjects = false;
   const units = value => Math.round(value * 1e6) / 1e6;
   const maxQuantity = 100000000;
   const paidStates = ['Не оплачено', 'Частично оплачено', 'Оплачено'];
@@ -3088,16 +3089,46 @@ const workExecution = (() => {
     ok(volume <= available, item.name + ' · превышение доступного объёма на ' + quantity(units(volume - available)) + ' ' + item.unit + '.');
   }
 
+  function renderObjectList() {
+    const objects = estimates.filter(item => Boolean(item.hiddenFromExecution) === showHiddenObjects);
+    const hiddenCount = showHiddenObjects ? objects.length : estimates.length - objects.length;
+    main.innerHTML = '<div class="heading"><h1>Выполнение работ</h1>' +
+      '<button class="btn" type="button" id="execution-toggle-hidden">' +
+      (showHiddenObjects ? 'К списку объектов' : 'Скрытые объекты (' + hiddenCount + ')') + '</button></div>' +
+      '<section class="panel execution-box" id="execution-objects">' +
+      table(['Объект', 'Смета', 'Договоры выполнения', 'Действия'], objects.map(item =>
+        '<tr><td><a class="text-btn" href="#execution/' + encodeURIComponent(item.id) + '">' + esc(item.name) +
+        '</a></td><td>№ ' + esc(item.id) + '</td><td>' + (item.execution?.contracts.length ?? 0) +
+        '</td><td><button class="btn" type="button" data-execution-visibility="' + esc(item.id) + '">' +
+        (showHiddenObjects ? 'Вернуть в список' : 'Скрыть объект') + '</button></td></tr>'),
+      showHiddenObjects ? 'Скрытых объектов нет.' : 'В списке нет объектов.') + '</section>';
+
+    const toggle = main.querySelector('#execution-toggle-hidden');
+    toggle.onclick = () => {
+      showHiddenObjects = !showHiddenObjects;
+      renderObjectList();
+      main.querySelector('#execution-toggle-hidden').focus();
+    };
+    main.querySelector('#execution-objects').onclick = event => {
+      const control = event.target.closest('[data-execution-visibility]');
+      const item = objects.find(item => item.id === control?.dataset.executionVisibility);
+      if (!item) return;
+      const previous = item.hiddenFromExecution;
+      item.hiddenFromExecution = !showHiddenObjects;
+      if (!save()) {
+        item.hiddenFromExecution = previous;
+        notify('Не удалось сохранить изменение в браузере.');
+        return;
+      }
+      renderObjectList();
+      main.querySelector('#execution-toggle-hidden').focus();
+      notify(showHiddenObjects ? 'Объект возвращён в список.' : 'Объект перемещён в скрытые.');
+    };
+  }
+
   function render(estimate) {
     crumb.innerHTML = '<a href="#execution">Выполнение работ</a>' + (estimate ? '<span> / № ' + esc(estimate.id) + '</span>' : '');
-    if (!estimate) {
-      main.innerHTML = '<div class="heading"><h1>Выполнение работ</h1></div><section class="panel execution-box">' +
-        table(['Объект', 'Смета', 'Договоры выполнения'], estimates.map(item =>
-          '<tr><td><a class="text-btn" href="#execution/' + encodeURIComponent(item.id) + '">' + esc(item.name) +
-          '</a></td><td>№ ' + esc(item.id) + '</td><td>' + (item.execution?.contracts.length ?? 0) + '</td></tr>'), 'Сначала добавьте смету объекта.') +
-        '</section>';
-      return;
-    }
+    if (!estimate) return renderObjectList();
     if (selected.object !== estimate.id) Object.assign(selected, { object: estimate.id, contract: '', report: '', act: '' });
     const data = estimate.execution ?? blank();
     const contract = data.contracts.find(item => item.id === selected.contract) ?? data.contracts[0];
