@@ -2740,7 +2740,10 @@ const workExecution = (() => {
     (overrun ? ' execution-overrun' : '') + '">' + text + '</td>';
   const totalsText = view => 'По позициям ' + amountText(view?.subtotal) + ' · НДС ' + amountText(view?.vat) +
     ' · К оплате по акту ' + amountText(view?.total);
-  const balanceText = cents => 'Общий остаток по смете по расценкам договора ' + amountText(cents);
+  const balanceText = (contract, totals) => 'Общий остаток по смете ' +
+    (contract.vatMode === 'none' ? 'без НДС ' : 'с НДС ') + amountText(totals?.total);
+  const vatEligible = (contract, item) => contract.vatMode === 'add' ||
+    (contract.vatMode === 'estimate' && addsEstimateVat(item.category));
   const signedActs = (data, contractId) => data.acts.filter(act => act.contractId === contractId && act.status === 'signed')
     .sort((left, right) => left.signedAt.localeCompare(right.signedAt));
   const actLine = (act, itemId) => act.lines.find(line => line.itemId === itemId);
@@ -2764,22 +2767,24 @@ const workExecution = (() => {
     };
   }
 
-  function snapshot(estimate, contract, report, act) {
-    const signed = act.status === 'signed';
-    if (signed) return act;
-    const lines = act.lines.map(line => {
-      const item = contract.items.find(item => item.id === line.itemId);
-      ok(item, 'Позиция акта отсутствует в договорной смете.');
-      return { ...line, number: item.number, name: item.name, unit: item.unit, price: item.price,
-        amount: lineAmountCents(line.quantity, item.price),
-        vatEligible: contract.vatMode === 'add' || (contract.vatMode === 'estimate' && addsEstimateVat(item.category)) };
-    });
+  function contractTotals(contract, lines) {
     const subtotal = lines.reduce((amount, line) => amount + line.amount, 0);
     const base = lines.reduce((amount, line) => amount + (line.vatEligible ? line.amount : 0), 0);
     const basisPoints = Math.round(contract.rate * 100);
     const vat = contract.vatMode === 'included' ? Math.round(subtotal * basisPoints / (10000 + basisPoints)) :
       Math.round(base * basisPoints / 10000);
-    return { ...act, lines, subtotal, vat, total: subtotal + (contract.vatMode === 'included' ? 0 : vat),
+    return { subtotal, vat, total: subtotal + (contract.vatMode === 'included' ? 0 : vat) };
+  }
+
+  function snapshot(estimate, contract, report, act) {
+    if (act.status === 'signed') return act;
+    const lines = act.lines.map(line => {
+      const item = contract.items.find(item => item.id === line.itemId);
+      ok(item, 'Позиция акта отсутствует в договорной смете.');
+      return { ...line, number: item.number, name: item.name, unit: item.unit, price: item.price,
+        amount: lineAmountCents(line.quantity, item.price), vatEligible: vatEligible(contract, item) };
+    });
+    return { ...act, lines, ...contractTotals(contract, lines),
       header: { object: estimate.name, scope: estimate.scope, estimateId: estimate.id,
         contractAmount: contract.items.reduce((total, item) => total + lineAmountCents(item.volume, item.price), 0),
         party: contract.party, side: contract.side,
@@ -2788,13 +2793,13 @@ const workExecution = (() => {
     };
   }
 
-  function actBalanceCents(data, contract, report, lines) {
+  function actBalanceTotals(data, contract, report, lines) {
     const volumes = new Map(lines.map(line => [line.itemId, line.quantity]));
-    return contract.items.reduce((total, item) => {
+    return contractTotals(contract, contract.items.map(item => {
       const remaining = quantities(data, contract, report, item).remaining;
       const balance = units(remaining - (volumes.get(item.id) ?? 0));
-      return total + (lineAmountCents(balance, item.price) ?? 0);
-    }, 0);
+      return { amount: lineAmountCents(balance, item.price) ?? 0, vatEligible: vatEligible(contract, item) };
+    }));
   }
 
   function contractFields(contract) {
@@ -2862,14 +2867,14 @@ const workExecution = (() => {
       'Проверено', 'Принято по текущему акту', 'Принято ранее', 'Принято всего', 'Остаток по актам',
       'Сумма за период', 'Ждёт приёмки', 'Комментарий'];
     let subtotal = 0;
-    let balanceSubtotal = 0;
+    const balances = [];
     const rows = new Map(contract.items.map((item, index) => {
       const entry = report.items[item.id] ?? {};
       const figures = quantities(data, contract, report, item, selectedAct?.status === 'signed' ? selectedAct : null);
       const completed = actualTotal(reportList, item.id) ?? 0;
       const balance = units(item.volume - completed);
       const balanceAmount = lineAmountCents(balance, item.price);
-      balanceSubtotal += balanceAmount ?? 0;
+      balances.push({ amount: balanceAmount ?? 0, vatEligible: vatEligible(contract, item) });
       const amount = lineAmountCents(entry.actual, item.price);
       subtotal += amount ?? 0;
       const edit = key => field(key + index, key === 'comment' ? 'Комментарий' : 'Объём', entry[key] ?? '', 'text', false,
@@ -2892,7 +2897,7 @@ const workExecution = (() => {
       ? reportRowsBySection(estimate, rows, headers.length) : [...rows.values()];
     const reportForm = form('quantities', table(headers, reportRows, 'Добавьте позиции в договорную смету.') +
       '<p><strong id="execution-report-total">Сумма выполнения за период по расценкам договора ' + amountText(subtotal) + '</strong></p>' +
-      '<p><strong id="execution-report-balance">' + balanceText(balanceSubtotal) + '</strong></p>' +
+      '<p><strong id="execution-report-balance">' + balanceText(contract, contractTotals(contract, balances)) + '</strong></p>' +
       (contract.items.length ? button('Сохранить выполнение') : ''));
     return create + '<section class="panel execution-box"><div class="positions-head"><h2>Выполнение за период</h2>' +
       '<label>Отчётный период <select id="execution-report">' + reportList.map(item => option(item.id, periodLabel(item), report.id)).join('') +
@@ -2934,7 +2939,7 @@ const workExecution = (() => {
         detail = '<p class="note" id="execution-act-volume-help">Введите число, 25% от объёма по смете, ' +
           '25% ОСТ от остатка или * для всего остатка. В акт можно включить объём в пределах графы «Доступно к включению».</p>' +
           form('act-lines', table(headers, actRows, 'Нет проверенных объёмов в пределах договора.') +
-            '<p><strong id="execution-act-balance">' + balanceText(actBalanceCents(data, contract, report, act.lines)) + '</strong></p>' +
+            '<p><strong id="execution-act-balance">' + balanceText(contract, actBalanceTotals(data, contract, report, act.lines)) + '</strong></p>' +
             button('Сохранить объёмы акта'));
       } else {
         detail = table(['Позиция', 'Объём в акте', 'Цена за ед., ₽', 'Сумма, ₽'], view.lines.map(line =>
@@ -3141,7 +3146,7 @@ const workExecution = (() => {
     const items = new Map(contract.items.map(item => [item.id, item]));
     const otherReports = draft ? [] : data.reports.filter(entry => entry.contractId === contract.id && entry.id !== report.id);
     let subtotal = 0;
-    let balanceSubtotal = 0;
+    const balances = [];
     let invalid = false;
     let changed = false;
     const lines = [];
@@ -3176,21 +3181,22 @@ const workExecution = (() => {
       input.setAttribute('aria-invalid', String(invalidInput || exceedsAvailable));
       invalid ||= invalidInput;
       subtotal += amount ?? 0;
-      balanceSubtotal += balanceAmount ?? 0;
+      if (!draft) balances.push({ amount: balanceAmount ?? 0, vatEligible: vatEligible(contract, item) });
       if (draft && volume > 0) lines.push({ itemId: item.id, quantity: volume });
     }
     if (draft) {
       main.querySelector('#execution-act-total').textContent =
         totalsText(invalid ? null : snapshot(estimate, contract, report, { ...act, lines }));
       element.querySelector('#execution-act-balance').textContent =
-        balanceText(invalid ? null : actBalanceCents(data, contract, report, lines));
+        balanceText(contract, invalid ? null : actBalanceTotals(data, contract, report, lines));
       for (const control of main.querySelectorAll('#execution-download-act, [data-exec-action="sign"] button')) {
         control.disabled = changed;
       }
     } else {
       element.querySelector('#execution-report-total').textContent =
         'Сумма выполнения за период по расценкам договора ' + amountText(invalid ? null : subtotal);
-      element.querySelector('#execution-report-balance').textContent = balanceText(invalid ? null : balanceSubtotal);
+      element.querySelector('#execution-report-balance').textContent =
+        balanceText(contract, invalid ? null : contractTotals(contract, balances));
     }
   }
 
